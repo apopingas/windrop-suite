@@ -1,0 +1,30 @@
+name: Build Unsigned IPA
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+jobs:
+  build:
+    runs-on: xcode-27
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install xcodegen
+      - run: xcodegen generate
+        working-directory: ios
+      - name: Compilar sin firma
+        working-directory: ios
+        run: |
+          xcodebuild build -project WinDrop.xcodeproj \
+            -scheme WinDropApp -configuration Release \
+            -sdk iphoneos -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO
+      - name: Empaquetar IPA
+        working-directory: ios
+        run: |
+          mkdir -p Payload
+          cp -r build/Build/Products/Release-iphoneos/WinDropApp.app Payload/
+          zip -r ../WinDrop.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WinDrop-IPA
+          path: WinDrop.ipa
