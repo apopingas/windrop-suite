@@ -1,42 +1,65 @@
 import SwiftUI
 
 struct ContentView: View {
-    @AppStorage("pc_host") private var pcHost = ""
-    @AppStorage("pairing_code") private var pairingCode = ""
+    @AppStorage(WinDropConfig.hostKey) private var pcHost = ""
+    @AppStorage(WinDropConfig.portKey) private var pcPort = WinDropConfig.defaultPort
+    @AppStorage(WinDropConfig.tokenKey) private var pairingCode = ""
+
     @State private var logs: [TransferLogEntry] = TransferLogStore.load()
+    @State private var isTesting = false
+    @State private var testStatusMessage: String?
+    @State private var testSucceeded = false
 
     var body: some View {
         NavigationStack {
             List {
-                Section("Estado: Fase 1 (Prueba de fuego)") {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("Esta compilación valida LongRunningIntent en iOS 27 con SideStore.")
-                            .font(.subheadline)
-                        Text("Al compartir un video con el atajo \"Enviar a PC\", el intent simulará 2 minutos (120 s) de progreso en la Dynamic Island sin cargar el video en memoria.")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding(.vertical, 4)
-                }
-
-                Section("Cómo probar") {
-                    Label("1. Abre Atajos y crea \"Enviar a PC\".", systemImage: "1.circle")
-                    Label("2. Activa \"Mostrar en la hoja de compartir\".", systemImage: "2.circle")
-                    Label("3. Añade la acción \"Enviar a PC\" de WinDrop y pásale Entrada del atajo.", systemImage: "3.circle")
-                    Label("4. En Fotos elige un video grande > Compartir > Enviar a PC.", systemImage: "4.circle")
-                }
-                .font(.footnote)
-
-                Section("Ajustes de PC (activos en Fase 2)") {
-                    TextField("IP o nombre de la PC (ej. 192.168.1.50)", text: $pcHost)
+                Section("Conexión con la PC (Fase 2)") {
+                    TextField("IP o nombre de la PC (ej. 192.168.1.40)", text: $pcHost)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                    SecureField("Código de emparejamiento", text: $pairingCode)
+                        .keyboardType(.URL)
+
+                    HStack {
+                        Text("Puerto")
+                        Spacer()
+                        TextField("8765", value: $pcPort, format: .number.grouping(.never))
+                            .keyboardType(.numberPad)
+                            .multilineTextAlignment(.trailing)
+                            .frame(width: 90)
+                    }
+
+                    TextField("Código de emparejamiento", text: $pairingCode)
+                        .textInputAutocapitalization(.characters)
+                        .autocorrectionDisabled()
+
+                    Button {
+                        Task { await testConnection() }
+                    } label: {
+                        HStack {
+                            if isTesting {
+                                ProgressView()
+                                    .padding(.trailing, 4)
+                            } else {
+                                Image(systemName: "wifi")
+                            }
+                            Text(isTesting ? "Probando conexión..." : "Probar conexión")
+                        }
+                    }
+                    .disabled(isTesting || pcHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || pairingCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                    if let message = testStatusMessage {
+                        Label(
+                            message,
+                            systemImage: testSucceeded ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"
+                        )
+                        .font(.footnote)
+                        .foregroundStyle(testSucceeded ? .green : .red)
+                    }
                 }
 
                 Section {
                     if logs.isEmpty {
-                        Text("Aún no hay ejecuciones registradas.")
+                        Text("Aún no hay envíos registrados.")
                             .foregroundStyle(.secondary)
                             .font(.footnote)
                     } else {
@@ -49,21 +72,34 @@ struct ContentView: View {
                                     Spacer()
                                     Text(entry.status)
                                         .font(.caption.bold())
-                                        .foregroundStyle(entry.status == "Completado" ? .green : .orange)
+                                        .foregroundStyle(entry.status.hasPrefix("Completado") ? .green : .orange)
                                 }
-                                Text("Tamaño: \(entry.formattedSize) · URL en disco: \(entry.hasFileURL ? "Sí" : "No")")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                Text("Duración: \(entry.elapsedSeconds)s / \(entry.targetSeconds)s · \(entry.timestamp.formatted(date: .omitted, time: .standard))")
+                                HStack(spacing: 8) {
+                                    Text(entry.formattedSize)
+                                    if let speed = entry.speedMBps {
+                                        Text(String(format: "· %.1f MB/s", speed))
+                                    }
+                                    Text("· \(entry.elapsedSeconds)s")
+                                }
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+
+                                if let sha = entry.sha256 {
+                                    Text("SHA-256: \(sha.prefix(16))…")
+                                        .font(.caption2.monospaced())
+                                        .foregroundStyle(.secondary)
+                                }
+
+                                Text(entry.timestamp.formatted(date: .abbreviated, time: .standard))
                                     .font(.caption2)
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(.tertiary)
                             }
                             .padding(.vertical, 2)
                         }
                     }
                 } header: {
                     HStack {
-                        Text("Historial de pruebas")
+                        Text("Historial de envíos")
                         Spacer()
                         Button("Actualizar") {
                             logs = TransferLogStore.load()
@@ -86,6 +122,32 @@ struct ContentView: View {
             .onAppear {
                 logs = TransferLogStore.load()
             }
+        }
+    }
+
+    private func testConnection() async {
+        isTesting = true
+        testStatusMessage = nil
+        defer { isTesting = false }
+
+        guard let baseURL = WinDropConfig.normalizedBaseURL(host: pcHost, port: pcPort) else {
+            testSucceeded = false
+            testStatusMessage = "IP o nombre de PC inválido."
+            return
+        }
+
+        let client = WinDropClient(
+            baseURL: baseURL,
+            token: pairingCode.trimmingCharacters(in: .whitespacesAndNewlines)
+        )
+
+        do {
+            let pong = try await client.ping()
+            testSucceeded = true
+            testStatusMessage = "Conectado a \(pong.hostname) (guardado en Descargas\\WinDrop)"
+        } catch {
+            testSucceeded = false
+            testStatusMessage = error.localizedDescription
         }
     }
 }

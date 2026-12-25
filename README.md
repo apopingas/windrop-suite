@@ -2,8 +2,9 @@
 
 AirDrop local de iPhone a Windows por Wi-Fi, siguiendo la **guía maestra v2** (App Intent en segundo plano con `LongRunningIntent` en iOS 27, sin Share Extension ni App Group).
 
-> **Estado actual: Fase 1 (Prueba de fuego)**
-> Solo se ha implementado la app iOS con un intent que recibe un video y simula 2 minutos de progreso en la Dynamic Island. La carpeta `windows/` queda vacía hasta confirmar la Fase 1.
+> **Estado actual: Fase 2 (Envío real con verificación SHA-256)**
+> - **Fase 1:** Superada en iPhone real con SideStore + iOS 27 + Dynamic Island (>30 s hasta 120 s con video grande).
+> - **Fase 2:** Servidor FastAPI en `windows/server.py` + subida real por trozos de 8 MB desde iOS con verificación SHA-256.
 
 ---
 
@@ -13,62 +14,60 @@ AirDrop local de iPhone a Windows por Wi-Fi, siguiendo la **guía maestra v2** (
 windrop-suite/
 ├── .github/
 │   └── workflows/
-│       └── build-ipa.yml      # Compila WinDrop.ipa sin firma en runs-on: xcode-27
+│       └── build-ipa.yml          # Compila WinDrop.ipa en xcode-27 y lo publica directo en Releases
 ├── ios/
-│   ├── project.yml            # Configuración de XcodeGen (target y scheme: WinDropApp, iOS 27.0)
+│   ├── project.yml                # XcodeGen (target y scheme: WinDropApp, iOS 27.0)
 │   └── WinDropApp/
 │       ├── WinDropApp.swift
-│       ├── ContentView.swift
-│       ├── EnviarAPCIntent.swift
-│       └── TransferLogStore.swift
-├── windows/                   # Vacía hasta la Fase 2
+│       ├── WinDropConfig.swift
+│       ├── WinDropClient.swift
+│       ├── EnviarAPCIntent.swift  # Subida real 8 MB + reintentos + SHA-256 streaming
+│       ├── TransferLogStore.swift
+│       └── ContentView.swift      # Ajustes IP/token, "Probar conexión" e historial
+├── windows/
+│   ├── server.py                  # Servidor FastAPI (puerto 8765, Descargas\WinDrop)
+│   ├── requirements.txt
+│   ├── setup-firewall.ps1         # Regla de Firewall TCP 8765 solo en red Privada
+│   └── start.bat
 └── README.md
 ```
 
 ---
 
-## Validación de `LongRunningIntent` (iOS 27 / WWDC26 sesión 345)
+## Cómo probar la Fase 2
 
-Se validó el diseño contra la documentación oficial de Apple (`developer.apple.com/documentation/appintents/longrunningintent`) y la sesión 345 de WWDC26:
+### 1. Instalar el nuevo `WinDrop.ipa` (descarga directa sin `.zip`)
+1. Descarga `WinDrop.ipa` directamente desde **Releases → `WinDrop Latest Build`** en GitHub (sin descomprimir nada).
+2. Instálalo en tu iPhone con **SideStore** (reemplazando la versión de Fase 1).
 
-- `LongRunningIntent` refina `ProgressReportingIntent` y `AppIntent`, permitiendo superar el límite estándar de 30 segundos en segundo plano.
-- El trabajo se ejecuta dentro de `try await performBackgroundTask { ... }`.
-- Actualizar `progress` (`totalUnitCount`, `completedUnitCount`, `localizedDescription`, `localizedAdditionalDescription`) con frecuencia es obligatorio: actúa como *heartbeat* para mantener viva la extensión de ejecución y alimenta automáticamente la **Live Activity** gestionada por el sistema en la Dynamic Island y pantalla de bloqueo.
-- `EnviarAPC` inspecciona únicamente `file.fileURL` para obtener el tamaño del archivo sin cargar el video en memoria.
-- Se incluyen en `Info.plist`: `NSSupportsLiveActivities`, `NSLocalNetworkUsageDescription` y `NSAppTransportSecurity.NSAllowsLocalNetworking`.
+### 2. Iniciar el servidor en Windows
+```powershell
+cd windows
+pip install -r requirements.txt
+python server.py
+```
+Al arrancar te mostrará:
+- Tus **IPs locales** (ej. `192.168.1.40`)
+- Tu **Código de emparejamiento (Token)** (guardado en `windows/config.json`)
+- La carpeta de destino (`Descargas\WinDrop`)
 
----
+> Si Windows bloquea la conexión desde el iPhone, ejecuta `windows\setup-firewall.ps1` como Administrador para abrir el puerto `8765` únicamente en redes **Privadas**.
 
-## Pasos de prueba (Fase 1)
+### 3. Configurar y probar conexión en el iPhone
+1. Abre **WinDrop** en el iPhone.
+2. Introduce la **IP de tu PC** y el **Código de emparejamiento**.
+3. Toca **Probar conexión** (acepta el permiso de **Red local** si iOS lo pide). Debería salir en verde: `Conectado a <TU-PC>`.
 
-### 1. Compilar y descargar el IPA
-1. Abre la pestaña **Actions** del repositorio en GitHub.
-2. Entra a la ejecución más reciente de **Build Unsigned IPA** (o ejecútalo manualmente con **Run workflow**).
-3. Descarga el artefacto **`WinDrop-IPA`** y descomprímelo para obtener `WinDrop.ipa`.
-
-### 2. Instalar con SideStore
-1. Instala `WinDrop.ipa` en tu iPhone (iOS 27+, idealmente iPhone 14 Pro o posterior para ver la Dynamic Island) usando **SideStore**.
-2. Abre **WinDrop** una vez para que iOS registre el App Intent.
-
-> **Aviso sobre SideStore:** Desde el 25 de diciembre de 2026 hay reportes de que Apple rechaza inicios de sesión de herramientas de sideload (errores `-20970` y `-29004`). Si aparecen, **no insistas** (la cuenta podría bloquearse) y actualiza la herramienta antes de reintentar.
-
-### 3. Crear el atajo "Enviar a PC" (una sola vez)
-1. Abre la app **Atajos** en el iPhone y crea un atajo nuevo llamado **`Enviar a PC`**.
-2. Toca la información del atajo (`i` / detalles) y activa **Mostrar en la hoja de compartir**, aceptando **medios y archivos**.
-3. Añade la acción **Enviar a PC** de **WinDrop**.
-4. En el parámetro **Archivo**, selecciona **Entrada del atajo** (sin añadir acciones de conversión).
-5. En **Fotos**, abre la hoja de **Compartir**, toca **Editar acciones** y añade **Enviar a PC** a favoritos.
-
-### 4. Ejecutar la prueba de fuego (criterio de aprobación de Fase 1)
-1. En **Fotos**, selecciona un **video grande** y toca **Compartir > Enviar a PC**.
-2. Verifica que:
-   - El intent arranca sin abrir la app en primer plano.
-   - Aparece la Live Activity en la **Dynamic Island** mostrando el progreso (`0%` hasta `100%`).
-   - Supera sin cortarse los **30 segundos** y completa los **120 segundos (2 minutos)**.
-3. Abre **WinDrop** y revisa el **Historial de pruebas**: debería mostrar el nombre del archivo, tamaño, `URL en disco: Sí`, `Duración: ~120s / 120s` y estado **Completado**.
+### 4. Enviar un video real (criterio de aprobación de Fase 2)
+1. En **Fotos**, elige un **video grande** → **Compartir** → **Enviar a PC**.
+2. Mira el progreso real (`%`, MB enviados y velocidad en `MB/s`) en la **Dynamic Island**.
+3. Al terminar, verifica:
+   - El video aparece en `Descargas\WinDrop`.
+   - En la consola de `server.py` y en el historial de WinDrop aparece **SHA-256 OK** (el servidor verifica tamaño exacto y hash SHA-256 antes de renombrar el `.part`).
+   - Compara tamaño/calidad del archivo recibido con el original en Fotos.
 
 ---
 
 ## Siguiente paso
 
-Cuando confirmes que la Fase 1 funciona correctamente en tu iPhone con SideStore, pasaremos a la **Fase 2** (servidor FastAPI en `windows/` + subida real por trozos de 8 MB con verificación SHA-256).
+Cuando confirmes que el video llega a `Descargas\WinDrop` con el mismo SHA-256, pasaremos a la **Fase 3** (aceptar/rechazar desde consola y luego desde tu Dynamic Island de PC por WebSocket `127.0.0.1`).

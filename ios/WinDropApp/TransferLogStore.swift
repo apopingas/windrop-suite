@@ -7,7 +7,8 @@ struct TransferLogEntry: Codable, Identifiable, Sendable {
     let hasFileURL: Bool
     let status: String
     let elapsedSeconds: Int
-    let targetSeconds: Int
+    let sha256: String?
+    let speedMBps: Double?
     let timestamp: Date
 
     var formattedSize: String {
@@ -17,8 +18,8 @@ struct TransferLogEntry: Codable, Identifiable, Sendable {
 }
 
 enum TransferLogStore {
-    private static let key = "windrop_phase1_logs"
-    private static let maxEntries = 20
+    private static let key = "windrop_transfer_logs_v2"
+    private static let maxEntries = 30
 
     static func load() -> [TransferLogEntry] {
         guard let data = UserDefaults.standard.data(forKey: key) else {
