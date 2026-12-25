@@ -1,0 +1,45 @@
+name: WinDrop
+options:
+  bundleIdPrefix: com.windrop
+  deploymentTarget:
+    iOS: "27.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "1"
+    TARGETED_DEVICE_FAMILY: "1"
+targets:
+  WinDropApp:
+    type: application
+    platform: iOS
+    deploymentTarget: "27.0"
+    sources:
+      - path: WinDropApp
+    info:
+      path: WinDropApp/Info.plist
+      properties:
+        CFBundleDisplayName: WinDrop
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+        NSSupportsLiveActivities: true
+        NSLocalNetworkUsageDescription: "WinDrop usa la red local para enviar videos y archivos a tu PC con Windows por Wi-Fi."
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.windrop.app
+        PRODUCT_NAME: WinDropApp
+schemes:
+  WinDropApp:
+    build:
+      targets:
+        WinDropApp: all
+    run:
+      config: Debug
+    archive:
+      config: Release
