@@ -10,6 +10,8 @@ import re
 import secrets
 import shutil
 import socket
+import sys
+import threading
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -58,9 +60,7 @@ def load_or_create_token() -> str:
 
 
 def sanitize_filename(raw_name: str) -> str:
-    # Strip any path components
     name = raw_name.replace("\\", "/").split("/")[-1]
-    # Remove control characters and illegal Windows filename characters
     name = re.sub(r'[\x00-\x1f<>:"/\\|?*]', "_", name)
     name = name.strip(" .")
     if not name:
@@ -72,7 +72,6 @@ def sanitize_filename(raw_name: str) -> str:
         stem = f"_{stem}"
         name = f"{stem}{suffix}"
 
-    # Cap filename length safely for Windows paths
     if len(name) > 180:
         name = f"{stem[: 180 - len(suffix)]}{suffix}"
     return name
@@ -139,6 +138,7 @@ class WinDropServerState:
         self.auto_accept = auto_accept
         self.transfers: dict[str, TransferSession] = {}
         self.ws_clients: set[WebSocket] = set()
+        self.loop: asyncio.AbstractEventLoop | None = None
         DOWNLOADS_DIR.mkdir(parents=True, exist_ok=True)
         INCOMPLETE_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -146,6 +146,45 @@ class WinDropServerState:
         if not provided:
             return False
         return hmac.compare_digest(provided.strip(), self.token)
+
+    def latest_pending(self) -> TransferSession | None:
+        pending = [s for s in self.transfers.values() if s.status == "pending"]
+        if not pending:
+            return None
+        return max(pending, key=lambda s: s.created_at)
+
+    async def apply_decision(self, transfer_id: str, decision: str, source: str) -> bool:
+        session = self.transfers.get(transfer_id)
+        if not session or session.status != "pending":
+            return False
+
+        if decision == "accept":
+            session.status = "accepted"
+            print(f"[WinDrop] Transferencia {transfer_id[:8]} ({session.filename}) ACEPTADA desde {source}.")
+            await self.broadcast(
+                {
+                    "type": "progress",
+                    "transfer_id": transfer_id,
+                    "filename": session.filename,
+                    "bytes_received": session.bytes_received,
+                    "expected_size": session.expected_size,
+                    "percent": 0,
+                }
+            )
+            return True
+        if decision == "reject":
+            session.status = "rejected"
+            session.part_path.unlink(missing_ok=True)
+            print(f"[WinDrop] Transferencia {transfer_id[:8]} ({session.filename}) RECHAZADA desde {source}.")
+            await self.broadcast(
+                {
+                    "type": "cancelled",
+                    "transfer_id": transfer_id,
+                    "reason": "rejected",
+                }
+            )
+            return True
+        return False
 
     async def broadcast(self, event: dict[str, Any]) -> None:
         if not self.ws_clients:
@@ -161,10 +200,16 @@ class WinDropServerState:
 
 
 PAIRING_TOKEN = load_or_create_token()
-AUTO_ACCEPT = os.environ.get("WINDROP_AUTO_ACCEPT", "1") != "0"
+# Fase 3: aprobación manual por defecto (consola o Dynamic Island de PC).
+AUTO_ACCEPT = os.environ.get("WINDROP_AUTO_ACCEPT", "0") == "1"
 state = WinDropServerState(token=PAIRING_TOKEN, auto_accept=AUTO_ACCEPT)
 
-app = FastAPI(title="WinDrop Server", version="2.0.0")
+app = FastAPI(title="WinDrop Server", version="3.0.0")
+
+
+@app.on_event("startup")
+async def on_startup() -> None:
+    state.loop = asyncio.get_running_loop()
 
 
 def require_token(
@@ -186,7 +231,7 @@ async def ping() -> dict[str, Any]:
     return {
         "status": "ok",
         "service": "WinDrop",
-        "phase": 2,
+        "phase": 3,
         "hostname": socket.gethostname(),
         "auto_accept": state.auto_accept,
         "save_dir": str(DOWNLOADS_DIR),
@@ -199,7 +244,6 @@ async def create_transfer_request(payload: TransferRequestPayload) -> dict[str, 
     safe_name = sanitize_filename(payload.filename)
     part_path = INCOMPLETE_DIR / f"{transfer_id}.part"
     part_path.parent.mkdir(parents=True, exist_ok=True)
-    # Create empty .part file immediately
     part_path.write_bytes(b"")
 
     initial_status = "accepted" if state.auto_accept else "pending"
@@ -215,6 +259,8 @@ async def create_transfer_request(payload: TransferRequestPayload) -> dict[str, 
 
     size_mb = payload.size / (1024 * 1024)
     print(f"[WinDrop] Solicitud {transfer_id[:8]}: {safe_name} ({size_mb:.2f} MB) -> {initial_status}")
+    if initial_status == "pending":
+        print("          >> Acepta/Rechaza en la Dynamic Island de PC o escribe 'a' / 'r' + Enter en esta consola.")
 
     await state.broadcast(
         {
@@ -429,23 +475,63 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
 
     await websocket.accept()
     state.ws_clients.add(websocket)
+    print(f"[WinDrop] Isla de PC conectada por WebSocket ({len(state.ws_clients)} cliente(s)).")
+
+    # Si ya había una solicitud pendiente al conectar la isla, enviarla de inmediato.
+    pending = state.latest_pending()
+    if pending:
+        await websocket.send_json(
+            {
+                "type": "incoming_request",
+                "transfer_id": pending.transfer_id,
+                "filename": pending.filename,
+                "size": pending.expected_size,
+                "mime_type": pending.mime_type,
+                "status": pending.status,
+            }
+        )
+
     try:
         while True:
             msg = await websocket.receive_json()
             if msg.get("type") == "decision":
                 tid = str(msg.get("transfer_id", ""))
                 decision = str(msg.get("decision", ""))
-                session = state.transfers.get(tid)
-                if session and session.status == "pending":
-                    if decision == "accept":
-                        session.status = "accepted"
-                    elif decision == "reject":
-                        session.status = "rejected"
-                        session.part_path.unlink(missing_ok=True)
+                await state.apply_decision(tid, decision, source="Isla de PC")
     except WebSocketDisconnect:
         pass
     finally:
         state.ws_clients.discard(websocket)
+        print(f"[WinDrop] Isla de PC desconectada ({len(state.ws_clients)} cliente(s)).")
+
+
+def start_console_decision_thread() -> None:
+    if not sys.stdin or not sys.stdin.isatty():
+        return
+
+    def _reader() -> None:
+        while True:
+            try:
+                line = sys.stdin.readline()
+                if not line:
+                    break
+                cmd = line.strip().lower()
+                if cmd not in ("a", "accept", "aceptar", "s", "si", "r", "reject", "rechazar", "n", "no"):
+                    continue
+                pending = state.latest_pending()
+                if not pending or not state.loop:
+                    print("[WinDrop] No hay ninguna transferencia pendiente.")
+                    continue
+                decision = "accept" if cmd in ("a", "accept", "aceptar", "s", "si") else "reject"
+                asyncio.run_coroutine_threadsafe(
+                    state.apply_decision(pending.transfer_id, decision, source="Consola"),
+                    state.loop,
+                )
+            except Exception:
+                break
+
+    t = threading.Thread(target=_reader, daemon=True)
+    t.start()
 
 
 def main() -> None:
@@ -453,24 +539,27 @@ def main() -> None:
     parser.add_argument("--host", default="0.0.0.0", help="Dirección de escucha (default: 0.0.0.0)")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT, help="Puerto HTTP (default: 8765)")
     parser.add_argument(
-        "--manual",
+        "--auto-accept",
         action="store_true",
-        help="No auto-aceptar transferencias (para Fase 3 con consola/isla).",
+        help="Aceptar transferencias automáticamente sin pedir confirmación.",
     )
     args = parser.parse_args()
 
-    state.auto_accept = not args.manual
+    state.auto_accept = args.auto_accept
     ips = detect_local_ips()
 
     print("=" * 60)
-    print("  WinDrop Server (Fase 2)")
+    print("  WinDrop Server (Fase 3: Aceptar/Rechazar + Dynamic Island)")
     print("=" * 60)
     print(f"  Carpeta destino : {DOWNLOADS_DIR}")
     print(f"  Puerto          : {args.port}")
     print(f"  IPs locales     : {', '.join(ips) if ips else 'No detectadas'}")
     print(f"  Código (Token)  : {state.token}")
-    print(f"  Auto-aceptar    : {'SÍ (Fase 2)' if state.auto_accept else 'NO (manual)'}")
+    print(f"  Aprobación      : {'AUTO' if state.auto_accept else 'MANUAL (Isla de PC / Consola [a/r])'}")
     print("=" * 60)
+
+    if not state.auto_accept:
+        start_console_decision_thread()
 
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")
 
