@@ -1,0 +1,15 @@
+# macOS & Xcode
+.DS_Store
+*.xcodeproj
+*.xcworkspace
+ios/build/
+ios/Payload/
+*.ipa
+DerivedData/
+
+# Python / Windows (Fase 2+)
+__pycache__/
+*.pyc
+.venv/
+venv/
+*.part
